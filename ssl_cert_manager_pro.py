@@ -72,7 +72,7 @@ except ImportError:  # pragma: no cover
 # ============================================================================
 
 APP_NAME = "SSL Certificate Manager Pro"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 APP_DIR_NAME = "SSLCertManagerPro"
 
 DEFAULT_OPENSSL_PATH = r"F:\OpenSSL Library\openssl-4.1\bin\openssl.exe"
@@ -243,7 +243,7 @@ def to_ascii_domain(name):
         return name.lower()
 
 
-_LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9\-_]{0,61}[a-z0-9])?$", re.I)
+_LABEL_RE = re.compile(r"^[a-z0-9]([a-z0-9\-]{0,61}[a-z0-9])?$", re.I)
 
 
 def validate_dns_name(name):
@@ -267,7 +267,7 @@ def validate_dns_name(name):
         return False, raw, "域名长度非法"
     labels = ascii_body.split(".")
     if any(not _LABEL_RE.match(lb) for lb in labels):
-        return False, raw, "包含非法字符（仅允许字母、数字、连字符）"
+        return False, raw, "包含非法字符（主机名只允许字母、数字、连字符，不能含下划线）"
     if wildcard and len(labels) < 2:
         return False, raw, "泛域名至少需要两级，如 *.example.com"
 
@@ -283,10 +283,11 @@ def parse_san_text(text):
         if not token:
             continue
         if is_ip_address(token):
-            key = ("IP", token.lower())
+            value = normalize_ip(token)      # 归一化，2001:0db8::1 与 2001:db8::1 视为同一个
+            key = ("IP", value)
             if key not in seen:
                 seen.add(key)
-                entries.append(("IP", token))
+                entries.append(("IP", value))
             continue
         ok, value, err = validate_dns_name(token)
         if not ok:
@@ -1027,6 +1028,32 @@ class CertGenerator(object):
 
     # ---- 主流程 ----
     def generate(self, spec, progress=None):
+        """生成一张证书。任何异常都会清理本次创建的目录，不留半成品。"""
+        spec.normalize()
+        self.os.ensure()
+
+        # CA 预检放在创建任何文件之前：CA 不合格时不会留下私钥 / CSR / 配置文件
+        if spec.mode == MODE_CA:
+            self.log.info("预检：校验 CA 证书与 CA 私钥是否可用")
+            self._precheck_ca(spec)
+
+        out_dir = self._prepare_dir(spec)
+        try:
+            return self._run_generation(spec, out_dir, progress)
+        except Exception:
+            self._cleanup_dir(out_dir)
+            raise
+
+    def _cleanup_dir(self, out_dir):
+        """失败回滚：目录由本次任务独占创建，里面全是本次产物，可整体删除"""
+        try:
+            if os.path.isdir(out_dir):
+                shutil.rmtree(out_dir, ignore_errors=True)
+                self.log.warn("生成失败，已清理本次创建的目录：%s" % out_dir)
+        except Exception as exc:
+            self.log.warn("清理失败目录 %s 时出错：%s" % (out_dir, scrub(str(exc))))
+
+    def _run_generation(self, spec, out_dir, progress=None):
         def report(stage, percent, message):
             self.log.info("[%d%%] %s：%s" % (percent, stage, message))
             if progress:
@@ -1035,10 +1062,6 @@ class CertGenerator(object):
                 except Exception:
                     pass
 
-        spec.normalize()
-        self.os.ensure()
-
-        out_dir = self._prepare_dir(spec)
         base = spec.file_base
         paths = {
             "key": os.path.join(out_dir, base + ".key"),
@@ -1096,9 +1119,6 @@ class CertGenerator(object):
 
         # 3) 签发证书
         serial = random_serial_hex()
-        if spec.mode == MODE_CA:
-            report("预检", 50, "校验 CA 证书与 CA 私钥是否可用")
-            self._precheck_ca(spec)
         if spec.mode == MODE_SELF:
             report("签发", 55, "自签名签发证书（有效期 %d 天）" % spec.days)
             args = ["x509", "-req", "-in", paths["csr"], "-signkey", paths["key"],
@@ -1189,12 +1209,15 @@ class CertGenerator(object):
                        "detail": "通过" if chain_ok else res.error_text()[:200]})
 
         missing = []
+        actual_ips = set(normalize_ip(x) for x in info.get("san_ip", []))
+        actual_dns = set(x.lower() for x in info.get("san_dns", []))
         for kind, value in spec.sans:
             if kind == "IP":
-                if value.lower() not in [x.lower() for x in info.get("san_ip", [])]:
+                # OpenSSL 会把 IPv6 规范化后写入证书，必须归一化后再比对，否则误报缺失
+                if normalize_ip(value) not in actual_ips:
                     missing.append(value)
             else:
-                if value.lower() not in [x.lower() for x in info.get("san_dns", [])]:
+                if value.lower() not in actual_dns:
                     missing.append(value)
         checks.append({"name": "SAN 完整性", "ok": not missing,
                        "detail": "全部 %d 个 SAN 已写入" % len(spec.sans) if not missing
@@ -1294,6 +1317,18 @@ class CertGenerator(object):
             raise CertManagerError("CA 证书已过期，无法继续签发")
         if ca_info.get("not_yet_valid"):
             raise CertManagerError("CA 证书尚未生效，无法签发")
+        usage = ca_info.get("key_usage") or ""
+        if usage and "Certificate Sign" not in usage and "keyCertSign" not in usage:
+            raise CertManagerError(
+                "CA 证书的密钥用途不含「签发证书」(keyCertSign)，不能用于签发下级证书")
+        ca_not_after = ca_info.get("not_after")
+        if ca_not_after:
+            leaf_end = utc_now() + datetime.timedelta(days=int(spec.days))
+            if leaf_end > ca_not_after:
+                remain = max((ca_not_after - utc_now()).days, 0)
+                raise CertManagerError(
+                    "签发有效期 %d 天会超过 CA 的到期时间（CA 剩余 %d 天）。\n"
+                    "请把有效期改短，或换一张有效期更长的 CA。" % (spec.days, remain))
         try:
             cert_pub = self.os.pubkey_of_cert(spec.ca_cert, "DER" if fmt == "DER" else "PEM")
             key_pub = self.os.pubkey_of_key(spec.ca_key, spec.ca_key_password)
@@ -1410,6 +1445,10 @@ class CertInspector(object):
             return info
         finally:
             if tmp_dir:
+                for name in ("key.pem", "cert.pem"):
+                    candidate = os.path.join(tmp_dir, name)
+                    if os.path.isfile(candidate):
+                        _shred_file(candidate)   # 先覆盖再删除
                 shutil.rmtree(tmp_dir, ignore_errors=True)
 
     # ---- 内部 ----
@@ -1485,20 +1524,41 @@ class CertInspector(object):
                            "detail": info.get("key_detail", "")})
 
         if info.get("self_signed"):
-            checks.append({"name": "信任链", "ok": True,
-                           "detail": "自签名证书，客户端需手动信任"})
+            checks.append({"name": "信任状态", "ok": True,
+                           "detail": "自签名：证书结构与自身签名有效，但客户端不会自动信任，"
+                                     "需手动导入到受信任根"})
         return checks
 
 
 def _make_private_temp_dir():
+    """临时目录：Windows 下用 icacls 收紧为仅当前用户，避免明文私钥被其他账户读取"""
     import tempfile
     path = tempfile.mkdtemp(prefix="sslcmp_")
     try:
         if os.name != "nt":
             os.chmod(path, 0o700)
+        else:
+            user = _current_windows_user()
+            if user:
+                proc = subprocess.Popen(
+                    ["icacls", path, "/inheritance:r", "/grant:r", "%s:(OI)(CI)F" % user],
+                    stdout=subprocess.PIPE, stderr=subprocess.PIPE, creationflags=0x08000000)
+                proc.communicate()
     except Exception:
         pass
     return path
+
+
+def _shred_file(path):
+    """删除前用 0 覆盖一次，降低明文私钥残留风险（Windows 的删除不等于安全擦除）"""
+    try:
+        size = os.path.getsize(path)
+        with open(path, "r+b") as fh:
+            fh.write(b"\x00" * size)
+            fh.flush()
+            os.fsync(fh.fileno())
+    except Exception:
+        pass
 
 
 def _extract_cn(subject):
@@ -2110,6 +2170,61 @@ def _self_test(openssl_path=None):
         check("自动新建目录策略可用",
               renamed_result["ok"] and renamed_result["out_dir"] not in conflict_dirs)
 
+        # ---- 8b. IPv6 / 域名规则 / 曲线摘要 / CA 有效期 / 失败清理 ----
+        print("\n[8b] IPv6、域名规则、曲线摘要、CA 有效期与失败清理")
+        v6 = CertSpec()
+        v6.cn = "v6.example.com"
+        v6.sans = parse_san_text("v6.example.com, 2001:0db8:0000:0000:0000:0000:0000:0001")
+        v6.out_dir = os.path.join(workdir, "v6")
+        v6_result = generator.generate(v6)
+        check("IPv6 长写法也能通过 SAN 校验", v6_result["ok"], v6_result.get("error") or "")
+
+        ok_us, _, _ = validate_dns_name("foo_bar.example.com")
+        check("拒绝含下划线的主机名", not ok_us)
+
+        p384 = CertSpec()
+        p384.cn = "p384.example.com"
+        p384.sans = parse_san_text("p384.example.com")
+        p384.algorithm = "ECC"
+        p384.curve = "P-384"
+        p384.digest = "sha384"
+        p384.out_dir = os.path.join(workdir, "p384")
+        p384_result = generator.generate(p384)
+        sig = (p384_result["info"].get("signature_algorithm") or "").lower()
+        check("P-384 配 SHA-384 签发成功", p384_result["ok"] and "sha384" in sig,
+              p384_result["info"].get("signature_algorithm", ""))
+
+        short_ca = CertSpec()
+        short_ca.cn = "短期 CA"
+        short_ca.usage = USE_CA
+        short_ca.days = 30
+        short_ca.out_dir = os.path.join(workdir, "shortca")
+        short_ca_result = generator.generate(short_ca)
+        long_leaf = leaf.clone()
+        long_leaf.ca_cert = short_ca_result["files"]["pem"]
+        long_leaf.ca_key = short_ca_result["files"]["key"]
+        long_leaf.days = 3650
+        long_leaf.out_dir = os.path.join(workdir, "longleaf")
+        rejected = False
+        try:
+            generator.generate(long_leaf)
+        except CertManagerError as exc:
+            rejected = "超过 CA 的到期时间" in str(exc)
+        check("拒绝有效期超过 CA 的签发", rejected)
+        check("预检失败时不留下任何文件",
+              not os.path.isdir(long_leaf.out_dir) or not os.listdir(long_leaf.out_dir))
+
+        cleanup_root = os.path.join(workdir, "cleanup")
+        os.makedirs(cleanup_root)
+        probe = CertSpec()
+        probe.cn = "cleanup.example.com"
+        probe.sans = parse_san_text("cleanup.example.com")
+        probe.out_dir = cleanup_root
+        created = generator._prepare_dir(probe)
+        write_text(os.path.join(created, "x.key"), "dummy")
+        generator._cleanup_dir(created)
+        check("失败清理会删除本次创建的目录", not os.path.exists(created))
+
         # ---- 9. 批量生成 ----
         print("\n[9] 批量生成")
         batch_root = os.path.join(workdir, "batch")
@@ -2235,6 +2350,10 @@ def _algo_by_label(label):
             return item[1], item[2], item[3]
     return ALGO_CHOICES[0][1], ALGO_CHOICES[0][2], ALGO_CHOICES[0][3]
 DIGEST_CHOICES = [("SHA-256（默认）", "sha256"), ("SHA-384", "sha384"), ("SHA-512", "sha512")]
+
+# ECC 曲线 -> 推荐的摘要：让签名强度与曲线强度匹配（P-384 配 SHA-256 会浪费曲线强度）
+CURVE_DIGEST = {"P-256": "sha256", "P-384": "sha384", "P-521": "sha512"}
+DIGEST_DISPLAY = {"sha256": "SHA-256", "sha384": "SHA-384", "sha512": "SHA-512"}
 POLICY_CHOICES = [("拒绝生成（推荐）", POLICY_REFUSE), ("自动新建目录", POLICY_NEWDIR)]
 
 
@@ -2496,10 +2615,20 @@ class SSLCertManagerApp(_TkBase):
                     self._set_busy(False, "就绪")
                     self.progress.configure(value=0)
                     if callback:
-                        callback(result, error)
+                        try:
+                            callback(result, error)
+                        except Exception as exc:  # 回调出错不能中断消息循环
+                            import traceback
+                            self.logger.error("界面回调出错：%s" % scrub(str(exc)))
+                            self.logger.error(scrub(traceback.format_exc())[:1200])
         except _queue.Empty:
             pass
-        self.after(120, self._drain)
+        except Exception as exc:
+            import traceback
+            self.logger.error("消息队列处理出错：%s" % scrub(str(exc)))
+            self.logger.error(scrub(traceback.format_exc())[:1200])
+        finally:
+            self.after(120, self._drain)   # 无论成败都要重新调度，否则界面永久冻结
 
     # ------------------------------------------------------------- 生成页
     def _build_generate_tab(self):
@@ -2667,13 +2796,18 @@ class SSLCertManagerApp(_TkBase):
                   foreground="#666666").pack(side="right")
 
     def _on_algo_change(self):
-        """切换密钥算法时更新说明，并锁定摘要固定的算法（Ed25519/Ed448/SM2/ML-DSA）"""
+        """切换密钥算法时：更新说明、按曲线匹配摘要、锁定摘要固定的算法"""
         if not hasattr(self, "lbl_algo_hint"):
             return
         label = self.var_algo.get()
-        algo = _algo_by_label(label)[0]
+        algo, _size, curve = _algo_by_label(label)
         desc = _algo_description(label)
         fixed = ALGO_SPECS.get(algo, ("", "", False))[2]
+        recommended = CURVE_DIGEST.get(curve)
+        if recommended:
+            self.var_digest.set(_choice_label(DIGEST_CHOICES, recommended))
+            desc = "%s；已按曲线强度自动选 %s，可手动调整" % (
+                desc, DIGEST_DISPLAY.get(recommended, recommended))
         if algo == "SM2":
             self.lbl_algo_hint.configure(text=desc + "；摘要固定为 SM3，摘要下拉框已锁定")
             self.cmb_digest.configure(state="disabled")
@@ -2797,12 +2931,15 @@ class SSLCertManagerApp(_TkBase):
             return
 
         self._set_text(self.txt_gen_result, "正在生成，请稍候...\n")
-        self.runner.path = self.var_openssl.get().strip()
+        openssl_path = self.var_openssl.get().strip()   # 任务开始即固定，运行中改路径不影响本次
 
         def work():
+            runner = OpenSSLRunner(openssl_path, self.logger)
+            generator = CertGenerator(runner, self.logger)
+
             def progress(stage, percent, message):
                 self.q.put(("progress", percent, "%s：%s" % (stage, message)))
-            return self.generator.generate(spec, progress=progress)
+            return generator.generate(spec, progress=progress)
 
         self._run_bg(work, self._on_generate_done, "正在生成证书...")
 
@@ -2928,9 +3065,13 @@ class SSLCertManagerApp(_TkBase):
         if not hasattr(self, "lbl_b_algo_hint"):
             return
         label = self.var_b_algo.get()
-        algo = _algo_by_label(label)[0]
+        algo, _size, curve = _algo_by_label(label)
         desc = _algo_description(label)
         fixed = ALGO_SPECS.get(algo, ("", "", False))[2]
+        recommended = CURVE_DIGEST.get(curve)
+        if recommended:
+            self.var_b_digest.set(_choice_label(DIGEST_CHOICES, recommended))
+            desc = "%s；已按曲线强度自动选 %s" % (desc, DIGEST_DISPLAY.get(recommended, recommended))
         if algo == "SM2":
             self.lbl_b_algo_hint.configure(text=desc + "；摘要固定为 SM3")
             self.cmb_b_digest.configure(state="disabled")
@@ -2994,18 +3135,19 @@ class SSLCertManagerApp(_TkBase):
 
         self.cancel.clear()
         self._clear_batch_rows()
-        self.runner.path = self.var_openssl.get().strip()
+        openssl_path = self.var_openssl.get().strip()
         auto_www = bool(self.var_b_www.get())
 
         def work():
+            runner = OpenSSLRunner(openssl_path, self.logger)
+            batch = BatchRunner(CertGenerator(runner, self.logger), self.logger, self.history)
+
             def progress(stage, percent, message):
                 self.q.put(("progress", percent, message))
 
-            runner = BatchRunner(self.generator, self.logger, self.history)
-            rows = runner.run(jobs, template, root, auto_www=auto_www,
-                              progress=progress, cancel=self.cancel,
-                              on_result=lambda r: self.q.put(("batch_row", r)))
-            return rows
+            return batch.run(jobs, template, root, auto_www=auto_www,
+                             progress=progress, cancel=self.cancel,
+                             on_result=lambda r: self.q.put(("batch_row", r)))
 
         self._run_bg(work, self._on_batch_done, "批量生成中...")
 
@@ -3080,11 +3222,12 @@ class SSLCertManagerApp(_TkBase):
         domains = [d.strip() for d in re.split(r"[,;\s，；]+", self.var_i_domains.get()) if d.strip()]
         key_password = self.var_i_key_pass.get()
         pfx_password = self.var_i_pfx_pass.get()
-        self.runner.path = self.var_openssl.get().strip()
+        openssl_path = self.var_openssl.get().strip()
 
         # 注意：Tk 变量只能在主线程读取，这里先取好值再交给后台线程
         def work():
-            return self.inspector.inspect(cert, key, key_password, pfx_password, domains)
+            inspector = CertInspector(OpenSSLRunner(openssl_path, self.logger), self.logger)
+            return inspector.inspect(cert, key, key_password, pfx_password, domains)
 
         self._run_bg(work, self._on_inspect_done, "正在检测证书...")
 
@@ -3464,7 +3607,7 @@ class SSLCertManagerApp(_TkBase):
                                  % self.var_openssl.get().strip())
 
     def _run_selftest(self):
-        self.runner.path = self.var_openssl.get().strip()
+        openssl_path = self.var_openssl.get().strip()
 
         def work():
             import io as _io
@@ -3472,22 +3615,31 @@ class SSLCertManagerApp(_TkBase):
             old_stdout = sys.stdout
             sys.stdout = buffer
             try:
-                _self_test(self.runner.path)
+                code = _self_test(openssl_path)
             finally:
                 sys.stdout = old_stdout
-            return buffer.getvalue()
+            return buffer.getvalue(), code
 
         self._run_bg(work, self._on_selftest_done, "自检中...")
 
-    def _on_selftest_done(self, output, error):
+    def _on_selftest_done(self, result, error):
         if error is not None:
             messagebox.showerror("自检失败", scrub(str(error)))
             return
+        output, code = result
         self._set_text(self.txt_log, "")
         for line in output.splitlines():
             level = "ok" if "[通过]" in line else ("error" if "[失败]" in line else "info")
             self._append_log(level, line)
-        messagebox.showinfo("自检完成", "自检结果已输出到运行日志。")
+        summary = ""
+        for line in reversed(output.splitlines()):
+            if "通过" in line and "失败" in line:
+                summary = line.strip()
+                break
+        if code == 0:
+            messagebox.showinfo("自检通过", "%s\n\n详情见运行日志。" % (summary or "全部自检项通过"))
+        else:
+            messagebox.showwarning("自检未通过", "%s\n\n存在失败项，详情见运行日志。" % (summary or "自检存在失败项"))
 
     def _browse_openssl(self):
         path = filedialog.askopenfilename(
