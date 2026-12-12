@@ -30,7 +30,8 @@ Windows 桌面工具 · 本地运行 · 无需联网 · 仅依赖 Python 标准�
 ------
     python ssl_cert_manager_pro.py              启动图形界面
     python ssl_cert_manager_pro.py --selftest   无界面全链路自检
-    python ssl_cert_manager_pro.py --check      检测 OpenSSL 是否可用
+    python ssl_cert_manager_pro.py --check      检测 OpenSSL 是否可用（找不到时自动查找）
+    python ssl_cert_manager_pro.py --find-openssl  列出本机所有可用的 OpenSSL
 """
 
 import os
@@ -72,9 +73,10 @@ except ImportError:  # pragma: no cover
 # ============================================================================
 
 APP_NAME = "SSL Certificate Manager Pro"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 APP_DIR_NAME = "SSLCertManagerPro"
 
+# 首选路径（只是候选之一）：不存在或不可执行时会自动在本机查找，不影响使用
 DEFAULT_OPENSSL_PATH = r"F:\OpenSSL Library\openssl-4.1\bin\openssl.exe"
 
 # ---- 默认生成参数（可在界面中修改） ----
@@ -468,7 +470,398 @@ class NullLogger(SafeLogger):
 
 
 # ============================================================================
-# 5. OpenSSL 运行器
+# 5. OpenSSL 自动定位
+# ============================================================================
+# 目的：不再把 openssl.exe 写死在某个盘符。查找顺序（先到先得，逐个实测 `openssl version`）：
+#   手动指定 > 环境变量 > 内置默认路径 > 程序所在目录 > 系统 PATH
+#   > 常见安装位置（Program Files / 各盘根目录 / Git / Anaconda / Strawberry / XAMPP …）
+#   > 注册表卸载项 > 全盘扫描（仅在需要时启用，带深度与时间上限）
+
+OPENSSL_EXE_NAMES = ("openssl.exe", "openssl") if os.name == "nt" else ("openssl",)
+
+# 全盘扫描时跳过的目录：体积巨大且几乎不可能装 OpenSSL
+_SCAN_SKIP_DIRS = frozenset((
+    "windows", "$recycle.bin", "system volume information", "node_modules",
+    ".git", ".svn", "$windows.~bt", "$windows.~ws", "recovery", "perflogs",
+))
+
+_ENV_FILE_KEYS = ("OPENSSL_PATH", "OPENSSL_BIN", "OPENSSL_EXE")
+_ENV_DIR_KEYS = ("OPENSSL_HOME", "OPENSSL_ROOT", "OPENSSL_ROOT_DIR", "OPENSSL_DIR")
+
+
+def _is_openssl_exe(path):
+    try:
+        return bool(path) and os.path.isfile(path) and \
+            os.path.basename(path).lower() in OPENSSL_EXE_NAMES
+    except Exception:
+        return False
+
+
+def _iter_drive_roots():
+    """所有可用盘符根目录（非 Windows 退化为常见 Unix 目录）"""
+    if os.name != "nt":
+        for root in ("/", "/usr", "/usr/local", "/opt"):
+            if os.path.isdir(root):
+                yield root
+        return
+    import string
+    for letter in string.ascii_uppercase:
+        root = "%s:\\" % letter
+        try:
+            if os.path.isdir(root):
+                yield root
+        except Exception:
+            continue
+
+
+def _paths_under_dir(base):
+    """给定一个「可能是安装根目录」的路径，产出其中可能存在的 openssl 可执行文件"""
+    if not base:
+        return
+    try:
+        base = os.path.expandvars(os.path.expanduser(str(base).strip().strip('"')))
+    except Exception:
+        return
+    if _is_openssl_exe(base):
+        yield base
+        return
+    if not os.path.isdir(base):
+        return
+    for name in OPENSSL_EXE_NAMES:
+        yield os.path.join(base, name)
+        yield os.path.join(base, "bin", name)
+        yield os.path.join(base, "Bin", name)
+        yield os.path.join(base, "usr", "bin", name)
+        yield os.path.join(base, "mingw64", "bin", name)
+    # 再往下一层：F:\OpenSSL Library\openssl-4.1\bin\openssl.exe 这类「合集目录 + 版本目录」结构
+    children = []
+    try:
+        with os.scandir(base) as it:
+            for entry in it:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        children.append(entry.path)
+                except Exception:
+                    continue
+    except Exception:
+        children = []
+    for child in children[:80]:
+        for name in OPENSSL_EXE_NAMES:
+            yield os.path.join(child, name)
+            yield os.path.join(child, "bin", name)
+
+
+def _env_candidates():
+    for key in _ENV_FILE_KEYS + _ENV_DIR_KEYS:
+        value = os.environ.get(key)
+        if not value:
+            continue
+        for path in _paths_under_dir(value):
+            yield path, "环境变量 %s" % key
+    conf = os.environ.get("OPENSSL_CONF")
+    if conf:
+        try:
+            conf_dir = os.path.dirname(os.path.abspath(conf))
+        except Exception:
+            conf_dir = ""
+        for path in _paths_under_dir(conf_dir):
+            yield path, "环境变量 OPENSSL_CONF"
+        for path in _paths_under_dir(os.path.dirname(conf_dir)):
+            yield path, "环境变量 OPENSSL_CONF"
+
+
+def _program_dir_candidates():
+    """程序自己所在目录：绿色版常把 openssl.exe 放在 EXE 旁边或 bin 子目录"""
+    dirs = []
+    for value in (sys.argv[0], sys.executable):
+        try:
+            dirs.append(os.path.dirname(os.path.abspath(value)))
+        except Exception:
+            pass
+    meipass = getattr(sys, "_MEIPASS", None)   # PyInstaller 单文件模式的解压目录
+    if meipass:
+        dirs.append(meipass)
+    try:
+        dirs.append(os.path.dirname(os.path.abspath(__file__)))
+    except Exception:
+        pass
+    for directory in dirs:
+        for path in _paths_under_dir(directory):
+            yield path, "程序所在目录"
+
+
+def _path_env_candidates():
+    for entry in (os.environ.get("PATH") or "").split(os.pathsep):
+        entry = entry.strip().strip('"')
+        if not entry:
+            continue
+        for name in OPENSSL_EXE_NAMES:
+            yield os.path.join(entry, name), "系统 PATH"
+
+
+def _common_install_candidates():
+    """常见安装位置：不动用全盘扫描也能覆盖绝大多数装法"""
+    import glob
+    bases = []
+    for key in ("ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData",
+                "LOCALAPPDATA", "APPDATA", "USERPROFILE", "PUBLIC"):
+        value = os.environ.get(key)
+        if value:
+            bases.append(value)
+    bases.extend(_iter_drive_roots())
+
+    patterns = (
+        "OpenSSL*", "openssl*", "LibreSSL*", "OpenSSL Library", "OpenSSL Library/*",
+        "Program Files/OpenSSL*", "Program Files (x86)/OpenSSL*",
+        "Program Files/Git", "Program Files (x86)/Git", "Git", "git",
+        "Anaconda3/Library", "Miniconda3/Library", "Anaconda/Library",
+        "Strawberry", "xampp/apache", "XAMPP/apache",
+        "tools/openssl", "tools/OpenSSL", "ssl", "SSL",
+    )
+    seen = set()
+    for base in bases:
+        for pattern in patterns:
+            try:
+                matches = glob.glob(os.path.join(base, pattern))
+            except Exception:
+                continue
+            for item in matches:
+                try:
+                    key = os.path.normcase(os.path.abspath(item))
+                except Exception:
+                    key = str(item).lower()
+                if key in seen:
+                    continue
+                seen.add(key)
+                for path in _paths_under_dir(item):
+                    yield path, "常见安装位置"
+
+
+def _registry_candidates():
+    """从注册表卸载项 / App Paths 里捞 OpenSSL 的安装位置（仅 Windows）"""
+    if os.name != "nt":
+        return
+    try:
+        import winreg
+    except Exception:
+        return
+
+    def _hints_from_value(value):
+        text = str(value or "").strip().strip('"')
+        if not text:
+            return
+        # 形如 "C:\Program Files\OpenSSL\uninstall.exe" / "C:\OpenSSL\bin\openssl.exe"
+        if _is_openssl_exe(text):
+            yield text
+            return
+        try:
+            if os.path.isfile(text):
+                text = os.path.dirname(text)
+        except Exception:
+            pass
+        for path in _paths_under_dir(text):
+            yield path
+
+    subkeys = (
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall",
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths",
+    )
+    for hive in (winreg.HKEY_LOCAL_MACHINE, winreg.HKEY_CURRENT_USER):
+        for sub in subkeys:
+            try:
+                key = winreg.OpenKey(hive, sub)
+            except Exception:
+                continue
+            try:
+                index = 0
+                while True:
+                    try:
+                        name = winreg.EnumKey(key, index)
+                    except Exception:
+                        break
+                    index += 1
+                    try:
+                        subkey = winreg.OpenKey(key, name)
+                    except Exception:
+                        continue
+                    try:
+                        if sub.endswith("App Paths"):
+                            if name.lower() not in OPENSSL_EXE_NAMES:
+                                continue
+                        else:
+                            try:
+                                display = str(winreg.QueryValueEx(subkey, "DisplayName")[0])
+                            except Exception:
+                                display = ""
+                            if "openssl" not in display.lower():
+                                continue
+                        for value_name in ("InstallLocation", "UninstallString",
+                                           "DisplayIcon", ""):
+                            try:
+                                value = winreg.QueryValueEx(subkey, value_name)[0]
+                            except Exception:
+                                continue
+                            for path in _hints_from_value(value):
+                                yield path, "注册表"
+                    finally:
+                        try:
+                            winreg.CloseKey(subkey)
+                        except Exception:
+                            pass
+            finally:
+                try:
+                    winreg.CloseKey(key)
+                except Exception:
+                    pass
+
+
+def _scan_candidates(max_depth=5, time_budget=25.0):
+    """兜底全盘扫描：限深度、限时间，不跟随符号链接"""
+    deadline = time.time() + max(float(time_budget), 1.0)
+    names = tuple(n.lower() for n in OPENSSL_EXE_NAMES)
+    for root in _iter_drive_roots():
+        stack = [(root, 0)]
+        while stack:
+            if time.time() > deadline:
+                return
+            current, depth = stack.pop()
+            try:
+                with os.scandir(current) as it:
+                    entries = list(it)
+            except Exception:
+                continue
+            for entry in entries:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        if depth + 1 > max_depth:
+                            continue
+                        if entry.name.lower() in _SCAN_SKIP_DIRS:
+                            continue
+                        stack.append((entry.path, depth + 1))
+                    elif entry.is_file(follow_symlinks=False):
+                        if entry.name.lower() in names:
+                            yield entry.path
+                except Exception:
+                    continue
+
+
+def iter_openssl_candidates(preferred=None, deep=False, time_budget=25.0, max_depth=5):
+    """按优先级产出 (路径, 来源说明)。路径未验证是否真的可执行。"""
+    seen = set()
+
+    def _emit(pairs):
+        for path, source in pairs:
+            if not path:
+                continue
+            try:
+                key = os.path.normcase(os.path.abspath(path))
+            except Exception:
+                key = str(path).lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            yield path, source
+
+    groups = []
+    if preferred:
+        groups.append([(preferred, "手动指定")])
+    groups.append([(DEFAULT_OPENSSL_PATH, "内置默认路径")])
+    groups.append(_env_candidates())
+    groups.append(_program_dir_candidates())
+    groups.append(_path_env_candidates())
+    groups.append(_common_install_candidates())
+    groups.append(_registry_candidates())
+    for group in groups:
+        for item in _emit(group):
+            yield item
+    if deep:
+        for item in _emit(((p, "全盘扫描") for p in
+                           _scan_candidates(max_depth=max_depth, time_budget=time_budget))):
+            yield item
+
+
+def probe_openssl(path, timeout=15):
+    """真正执行 `openssl version`，可用则返回版本首行，否则返回 None"""
+    if not path or not os.path.isfile(path):
+        return None
+    kwargs = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE,
+              "stdin": subprocess.DEVNULL}
+    if os.name == "nt":
+        kwargs["creationflags"] = 0x08000000   # 隐藏控制台窗口
+    try:
+        proc = subprocess.Popen([path, "version"], **kwargs)
+        try:
+            out, _err = proc.communicate(timeout=timeout)
+        except TypeError:      # 极旧版本 communicate 不支持 timeout
+            out, _err = proc.communicate()
+        rc = proc.returncode
+    except Exception:
+        return None
+    if rc != 0:
+        return None
+    text = decode_bytes(out).strip()
+    if not text:
+        return None
+    first = text.splitlines()[0].strip()
+    low = first.lower()
+    if "openssl" not in low and "libressl" not in low and "boringssl" not in low:
+        return None
+    return first
+
+
+def _version_key(version_text):
+    """排序键：真 OpenSSL 优先，其次版本号从高到低"""
+    text = (version_text or "").lower()
+    match = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", text)
+    if match:
+        major, minor, patch = (int(match.group(1)), int(match.group(2)),
+                               int(match.group(3) or 0))
+    else:
+        major, minor, patch = 0, 0, 0
+    return (1 if "openssl" in text else 0, major, minor, patch)
+
+
+def find_openssl(preferred=None, deep=False, logger=None, time_budget=25.0,
+                 max_probes=80):
+    """探测本机所有可用的 OpenSSL。
+
+    返回 [(路径, 版本文本, 来源)]，已按「手动指定优先 → 版本从高到低」排序。
+    deep=True 时在常规位置找不到的情况下追加全盘扫描。
+    """
+    results = []
+    probes = 0
+    for path, source in iter_openssl_candidates(preferred=preferred, deep=deep,
+                                                time_budget=time_budget):
+        if probes >= max_probes:
+            break
+        try:
+            if not os.path.isfile(path):
+                continue
+        except Exception:
+            continue
+        probes += 1
+        version = probe_openssl(path)
+        if not version:
+            continue
+        if logger:
+            logger.info("发现 OpenSSL：%s（%s，来源：%s）" % (path, version, source))
+        results.append((path, version, source))
+        if source == "手动指定":
+            return results          # 手动指定的路径可用就不再挑别的
+    results.sort(key=lambda item: _version_key(item[1]), reverse=True)
+    return results
+
+
+def resolve_openssl(preferred=None, deep=False, logger=None, time_budget=25.0):
+    """挑一个最合适的 OpenSSL。返回 (路径, 版本, 来源)；找不到返回 None"""
+    results = find_openssl(preferred=preferred, deep=deep, logger=logger,
+                           time_budget=time_budget)
+    return results[0] if results else None
+
+
+# ============================================================================
+# 6. OpenSSL 运行器
 # ============================================================================
 
 class CmdResult(object):
@@ -488,21 +881,99 @@ class CmdResult(object):
 
 
 class OpenSSLRunner(object):
-    """OpenSSL 命令封装：密码走环境变量，输出脱敏，不打印私钥"""
+    """OpenSSL 命令封装：密码走环境变量，输出脱敏，不打印私钥
 
-    def __init__(self, openssl_path=None, logger=None):
-        self.path = openssl_path or DEFAULT_OPENSSL_PATH
+    路径不再写死：指定路径不可用时自动在本机查找（环境变量 / 程序目录 / PATH /
+    常见安装位置 / 注册表，可选全盘扫描），找到后自动改用并记录来源。
+    """
+
+    def __init__(self, openssl_path=None, logger=None, auto_detect=True, deep_scan=False,
+                 deep_fallback=False):
         self.logger = logger or NullLogger()
+        self.auto_detect = auto_detect
+        self.deep_scan = deep_scan
+        self.deep_fallback = deep_fallback   # 常规位置找不到时，是否再自动做全盘扫描
+        self.source = ""            # 当前路径的来源说明（手动指定 / 自动查找…）
+        self._path = ""
+        self._explicit = False      # 路径是否由调用方明确给出
+        self._verified = False      # 当前路径已实测可用
+        self._auto_tried = False    # 已做过一次自动查找，避免重复扫描
         self._version_cache = None
+        # 留空即代表「不确定」，交给自动查找；内置默认路径仍在候选列表里
+        self.path = (openssl_path or "").strip()
+
+    # ---- 路径（赋值即失效缓存：界面改路径后必须重新实测） ----
+    @property
+    def path(self):
+        return self._path
+
+    @path.setter
+    def path(self, value):
+        value = (value or "").strip()
+        if value != self._path:
+            self._verified = False
+            self._auto_tried = False
+            self._version_cache = None
+            self.source = ""
+        self._path = value
+        self._explicit = bool(value)
 
     # ---- 基础 ----
     def exists(self):
-        return bool(self.path) and os.path.isfile(self.path)
+        return bool(self._path) and os.path.isfile(self._path)
+
+    def autodetect(self, deep=None, time_budget=25.0):
+        """在本机查找可用的 OpenSSL，成功则改用并返回 True"""
+        if deep is None:
+            deep = self.deep_scan
+        preferred = self._path or None
+        self._auto_tried = True
+        self.logger.info("正在本机查找 OpenSSL%s…" % ("（含全盘扫描，可能需要几十秒）" if deep else ""))
+        found = resolve_openssl(preferred=preferred, deep=deep, logger=self.logger,
+                                time_budget=time_budget)
+        if not found:
+            return False
+        path, version, source = found
+        self.adopt(path, version, source)
+        if preferred and os.path.normcase(preferred) != os.path.normcase(path):
+            self.logger.warn("原路径不可用，已自动改用：%s（来源：%s）" % (path, source))
+        else:
+            self.logger.ok("已定位 OpenSSL：%s（%s，来源：%s）" % (path, version, source))
+        return True
+
+    def adopt(self, path, version="", source=""):
+        """直接采用一个已实测可用的路径（界面异步检测回来后用）"""
+        self.path = path
+        if source:
+            self.source = source
+        if version:
+            self._version_cache = version
+            self._verified = True
 
     def ensure(self):
-        if not self.exists():
-            raise CertManagerError(
-                "未找到 OpenSSL：%s\n请在「设置」页指定正确的 openssl.exe 路径。" % self.path)
+        if self._verified and self.exists():
+            return
+        if self.exists() and probe_openssl(self._path):
+            self._verified = True
+            if not self.source:
+                self.source = "手动指定" if self._explicit else "当前路径"
+            return
+        if self.exists():
+            self.logger.warn("路径存在但无法执行：%s" % self._path)
+        if self.auto_detect and not self._auto_tried:
+            # 第一轮：常规位置（快）；第二轮：全盘扫描（慢，只在允许时做）
+            if self.autodetect(deep=self.deep_scan):
+                return
+            if self.deep_fallback and not self.deep_scan:
+                if self.autodetect(deep=True, time_budget=40.0):
+                    return
+        raise CertManagerError(
+            "未找到可用的 OpenSSL。\n"
+            "已尝试：手动指定路径、OPENSSL_* 环境变量、程序所在目录、系统 PATH、"
+            "常见安装位置（Program Files / 各盘根目录 / Git / Anaconda 等）、注册表%s。\n"
+            "请在「设置」页或顶部「自动查找」指定正确的 openssl.exe。" %
+            ("、全盘扫描" if (self.deep_scan or self.deep_fallback)
+             else "（未做全盘扫描，可点「自动查找」深度搜索）"))
 
     def version(self, refresh=False):
         if self._version_cache and not refresh:
@@ -576,7 +1047,7 @@ def _normalize_pem(text):
 
 
 # ============================================================================
-# 6. 证书规格与 OpenSSL 配置生成
+# 7. 证书规格与 OpenSSL 配置生成
 # ============================================================================
 
 def _cfg_quote(value):
@@ -823,7 +1294,7 @@ def build_openssl_config(spec):
 
 
 # ============================================================================
-# 7. 证书解析（检测引擎的基础）
+# 8. 证书解析（检测引擎的基础）
 # ============================================================================
 
 def _parse_ext_sections(text):
@@ -985,7 +1456,7 @@ def match_hostname(dns_names, ip_names, hostname):
 
 
 # ============================================================================
-# 8. 证书生成引擎
+# 9. 证书生成引擎
 # ============================================================================
 
 class CertGenerator(object):
@@ -1365,7 +1836,7 @@ class CertGenerator(object):
 
 
 # ============================================================================
-# 9. 证书检测引擎
+# 10. 证书检测引擎
 # ============================================================================
 
 def detect_cert_format(path):
@@ -1650,7 +2121,7 @@ def format_report(info):
 
 
 # ============================================================================
-# 10. 历史记录
+# 11. 历史记录
 # ============================================================================
 
 class HistoryStore(object):
@@ -1695,7 +2166,7 @@ class HistoryStore(object):
 
 
 # ============================================================================
-# 11. 宝塔部署说明
+# 12. 宝塔部署说明
 # ============================================================================
 
 def build_baota_guide(record):
@@ -1802,7 +2273,7 @@ def build_baota_guide(record):
 
 
 # ============================================================================
-# 12. 批量生成
+# 13. 批量生成
 # ============================================================================
 
 def parse_batch_lines(text):
@@ -1905,7 +2376,7 @@ class BatchRunner(object):
 
 
 # ============================================================================
-# 13. 应用配置
+# 14. 应用配置
 # ============================================================================
 
 class AppConfig(object):
@@ -1943,7 +2414,7 @@ class AppConfig(object):
 
 
 # ============================================================================
-# 14. 无界面自检（--selftest）
+# 15. 无界面自检（--selftest）
 # ============================================================================
 
 def _self_test(openssl_path=None):
@@ -1965,7 +2436,7 @@ def _self_test(openssl_path=None):
     print(" %s v%s 自检" % (APP_NAME, APP_VERSION))
     print("=" * 62)
 
-    runner = OpenSSLRunner(openssl_path)
+    runner = OpenSSLRunner(openssl_path, deep_fallback=True)   # 自检在后台线程，可放心做全盘扫描
     try:
         print("\n[1] OpenSSL 环境")
         version = runner.version()
@@ -2290,7 +2761,7 @@ def _self_test(openssl_path=None):
 
 
 # ============================================================================
-# 15. 图形界面
+# 16. 图形界面
 # ============================================================================
 
 ALGO_CHOICES = [
@@ -2397,6 +2868,7 @@ class SSLCertManagerApp(_TkBase):
         self.title("%s v%s" % (APP_NAME, APP_VERSION))
         self.geometry("1260x900")
         self.minsize(1024, 640)
+        self._setup_icon()
         self._setup_style()
         self._build_menu()
         self._build_header()
@@ -2409,6 +2881,23 @@ class SSLCertManagerApp(_TkBase):
         self._refresh_openssl_status()
 
     # ------------------------------------------------------------------ 外观
+    def _setup_icon(self):
+        """窗口图标：打包后直接用 EXE 内嵌的图标；源码运行时取同目录的 opensll.ico"""
+        candidates = []
+        if getattr(sys, "frozen", False):
+            candidates.append(sys.executable)     # PyInstaller --icon 已把图标嵌进 EXE
+        base = os.path.dirname(os.path.abspath(sys.argv[0]))
+        candidates.append(os.path.join(base, "opensll.ico"))
+        candidates.append(os.path.join(base, "ico.ico"))
+        for path in candidates:
+            try:
+                if path and os.path.isfile(path):
+                    self.iconbitmap(path)
+                    return True
+            except Exception:
+                continue
+        return False
+
     def _setup_style(self):
         try:
             import tkinter.font as tkfont
@@ -2470,6 +2959,7 @@ class SSLCertManagerApp(_TkBase):
         entry.pack(side="left", padx=(0, 6))
         ttk.Button(frame, text="浏览...", command=self._browse_openssl).pack(side="left")
         ttk.Button(frame, text="检测", command=self._check_openssl).pack(side="left", padx=6)
+        ttk.Button(frame, text="自动查找", command=self._auto_find_openssl).pack(side="left")
         self.lbl_openssl = ttk.Label(frame, text="未检测", foreground="#a05000")
         self.lbl_openssl.pack(side="left", padx=6)
 
@@ -2659,7 +3149,7 @@ class SSLCertManagerApp(_TkBase):
         row = 0
         row = self._field(left, row, "通用名称 CN", ttk.Entry(left, textvariable=self.var_cn),
                           required=True,
-                          hint="证书名称，填主域名（如 yyhx.com）；留空则自动取第一个 SAN")
+                          hint="证书名称，填主域名（如 baidu.com）；留空则自动取第一个 SAN")
         row = self._field(left, row, "组织 O", ttk.Entry(left, textvariable=self.var_org),
                           hint="以下身份信息浏览器不校验，只在证书详情里显示，全部可留空")
         row = self._field(left, row, "部门 OU", ttk.Entry(left, textvariable=self.var_ou))
@@ -2675,7 +3165,7 @@ class SSLCertManagerApp(_TkBase):
         ttk.Label(left, text="决定证书能用在哪些域名：每行一个或逗号分隔；支持 *.example.com 泛域名与 IP",
                   style="Hint.TLabel").grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 2))
         row += 1
-        ttk.Label(left, text="（泛域名只匹配一级：*.yyhx.com 匹配 a.yyhx.com，不匹配 yyhx.com）",
+        ttk.Label(left, text="（泛域名只匹配一级：*.baidu.com 匹配 a.baidu.com，不匹配 baidu.com）",
                   style="Hint.TLabel").grid(row=row, column=0, columnspan=2, sticky="w", pady=(0, 2))
         row += 1
         self.txt_san = scrolledtext.ScrolledText(left, height=4, width=40)
@@ -2934,7 +3424,8 @@ class SSLCertManagerApp(_TkBase):
         openssl_path = self.var_openssl.get().strip()   # 任务开始即固定，运行中改路径不影响本次
 
         def work():
-            runner = OpenSSLRunner(openssl_path, self.logger)
+            # 后台线程：常规位置找不到时允许全盘扫描，不会卡界面
+            runner = OpenSSLRunner(openssl_path, self.logger, deep_fallback=True)
             generator = CertGenerator(runner, self.logger)
 
             def progress(stage, percent, message):
@@ -3139,7 +3630,7 @@ class SSLCertManagerApp(_TkBase):
         auto_www = bool(self.var_b_www.get())
 
         def work():
-            runner = OpenSSLRunner(openssl_path, self.logger)
+            runner = OpenSSLRunner(openssl_path, self.logger, deep_fallback=True)
             batch = BatchRunner(CertGenerator(runner, self.logger), self.logger, self.history)
 
             def progress(stage, percent, message):
@@ -3226,7 +3717,8 @@ class SSLCertManagerApp(_TkBase):
 
         # 注意：Tk 变量只能在主线程读取，这里先取好值再交给后台线程
         def work():
-            inspector = CertInspector(OpenSSLRunner(openssl_path, self.logger), self.logger)
+            inspector = CertInspector(
+                OpenSSLRunner(openssl_path, self.logger, deep_fallback=True), self.logger)
             return inspector.inspect(cert, key, key_password, pfx_password, domains)
 
         self._run_bg(work, self._on_inspect_done, "正在检测证书...")
@@ -3539,9 +4031,17 @@ class SSLCertManagerApp(_TkBase):
         bar.grid(row=4, column=0, columnspan=3, sticky="w", pady=(10, 0))
         ttk.Button(bar, text="保存设置", command=self._save_settings).pack(side="left")
         ttk.Button(bar, text="检测 OpenSSL", command=self._check_openssl).pack(side="left", padx=6)
-        ttk.Button(bar, text="打开日志目录", command=self._open_log_dir).pack(side="left")
+        ttk.Button(bar, text="自动查找", command=self._auto_find_openssl).pack(side="left")
+        ttk.Button(bar, text="打开日志目录", command=self._open_log_dir).pack(side="left", padx=6)
         self.btn_selftest = ttk.Button(bar, text="运行自检", command=self._run_selftest)
         self.btn_selftest.pack(side="left", padx=6)
+
+        tip = ttk.Label(
+            box,
+            text="路径留空或填错时，程序会自动在本机查找 OpenSSL：环境变量 → 程序目录 → PATH → "
+                 "常见安装位置 → 注册表；「自动查找」会额外做全盘扫描。",
+            style="Hint.TLabel", justify="left", wraplength=760)
+        tip.grid(row=5, column=0, columnspan=3, sticky="w", pady=(6, 0))
 
         info = ttk.LabelFrame(tab, text="安全设计", padding=10)
         info.grid(row=1, column=0, sticky="nsew", pady=(10, 0))
@@ -3581,30 +4081,115 @@ class SSLCertManagerApp(_TkBase):
         messagebox.showinfo("已保存", "设置已保存。")
 
     # ------------------------------------------------------------- 公共动作
-    def _refresh_openssl_status(self):
+    def _refresh_openssl_status(self, deep=False):
+        """检测当前路径；不可用时自动在本机查找（deep=True 时含全盘扫描）"""
         path = self.var_openssl.get().strip()
         self.runner.path = path
-        if not path or not os.path.isfile(path):
-            self.lbl_openssl.configure(text="未找到 OpenSSL", foreground="#c02020")
-            return False
+        self.runner.deep_scan = deep
         try:
-            version = self.runner.version(refresh=True)
-            self.lbl_openssl.configure(text=version, foreground="#0a7d32")
-            return True
+            version = self.runner.version(refresh=True)   # ensure() 内部会按需自动查找
         except CertManagerError as exc:
-            self.lbl_openssl.configure(text="不可用", foreground="#c02020")
+            self.lbl_openssl.configure(text="未找到 OpenSSL", foreground="#c02020")
             self.logger.error(str(exc))
             return False
+        # 自动查找可能换了路径，同步回输入框与设置页
+        if self.runner.path and self.runner.path != path:
+            self.var_openssl.set(self.runner.path)
+            self.var_s_openssl.set(self.runner.path)
+        label = version
+        if self.runner.source and self.runner.source != "手动指定":
+            label = "%s（%s）" % (version, self.runner.source)
+        self.lbl_openssl.configure(text=label, foreground="#0a7d32")
+        return True
 
     def _check_openssl(self):
         self.var_s_openssl.set(self.var_openssl.get().strip())
         if self._refresh_openssl_status():
-            messagebox.showinfo("OpenSSL 可用", "版本：%s\n路径：%s"
-                                % (self.runner.version(), self.var_openssl.get().strip()))
-        else:
-            messagebox.showerror("OpenSSL 不可用",
-                                 "无法使用该路径的 OpenSSL：\n%s\n\n请在「设置」页指定正确的 openssl.exe。"
-                                 % self.var_openssl.get().strip())
+            messagebox.showinfo("OpenSSL 可用", "版本：%s\n路径：%s\n来源：%s"
+                                % (self.runner.version(), self.runner.path,
+                                   self.runner.source or "手动指定"))
+            return
+        if messagebox.askyesno("OpenSSL 不可用",
+                               "当前路径无法使用：\n%s\n\n"
+                               "是否做一次全盘扫描查找 openssl.exe？\n（可能需要几十秒）"
+                               % self.var_openssl.get().strip()):
+            self._auto_find_openssl()
+
+    def _auto_find_openssl(self):
+        """后台全盘查找，列出所有可用 OpenSSL 供选择"""
+
+        def work():
+            # 不传 preferred：即使当前路径可用，也把本机所有可用版本都列出来
+            return find_openssl(deep=True, logger=self.logger, time_budget=40.0)
+
+        self._run_bg(work, self._on_auto_find_done, "正在查找 OpenSSL（全盘扫描）...")
+
+    def _on_auto_find_done(self, result, error):
+        if error is not None:
+            messagebox.showerror("查找失败", scrub(str(error)))
+            return
+        results = result or []
+        if not results:
+            messagebox.showwarning(
+                "未找到 OpenSSL",
+                "已扫描环境变量、程序目录、PATH、常见安装位置、注册表与各磁盘，"
+                "仍未找到可用的 openssl.exe。\n\n请手动指定路径，或安装 OpenSSL 后重试。")
+            return
+        if len(results) == 1:
+            path, version, source = results[0]
+            self._apply_openssl(path, version, source)
+            return
+        self._choose_openssl(results)
+
+    def _choose_openssl(self, results):
+        """找到多个时弹出列表让用户挑一个"""
+        win = tk.Toplevel(self)
+        win.title("选择 OpenSSL")
+        win.transient(self)
+        win.geometry("820x360")
+        ttk.Label(win, text="找到 %d 个可用的 OpenSSL，请选择一个：" % len(results),
+                  padding=(10, 8, 10, 4)).pack(anchor="w")
+        frame = ttk.Frame(win, padding=(10, 0, 10, 6))
+        frame.pack(fill="both", expand=True)
+        scroll = ttk.Scrollbar(frame, orient="vertical")
+        listbox = tk.Listbox(frame, yscrollcommand=scroll.set, activestyle="none")
+        scroll.configure(command=listbox.yview)
+        listbox.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        for path, version, source in results:
+            listbox.insert("end", "%s  |  %s  |  %s" % (version, path, source))
+        listbox.selection_set(0)
+
+        def use_selected():
+            selection = listbox.curselection()
+            if not selection:
+                return
+            path, version, source = results[selection[0]]
+            win.destroy()
+            self._apply_openssl(path, version, source)
+
+        bar = ttk.Frame(win, padding=(10, 0, 10, 10))
+        bar.pack(fill="x")
+        ttk.Button(bar, text="使用所选", command=use_selected).pack(side="left")
+        ttk.Button(bar, text="取消", command=win.destroy).pack(side="left", padx=6)
+        listbox.bind("<Double-Button-1>", lambda _e: use_selected())
+        win.grab_set()
+
+    def _apply_openssl(self, path, version="", source=""):
+        """采用一个 OpenSSL：同步界面、设置与配置"""
+        self.var_openssl.set(path)
+        self.var_s_openssl.set(path)
+        self.runner.adopt(path, version, source)
+        self.cfg.set("openssl_path", path)
+        try:
+            self.cfg.save()
+        except Exception:
+            pass
+        label = version or "已选择"
+        if source:
+            label = "%s（%s）" % (label, source)
+        self.lbl_openssl.configure(text=label, foreground="#0a7d32")
+        self.logger.ok("已选用 OpenSSL：%s（%s，来源：%s）" % (path, version or "未检测", source))
 
     def _run_selftest(self):
         openssl_path = self.var_openssl.get().strip()
@@ -3691,11 +4276,11 @@ class SSLCertManagerApp(_TkBase):
     def _show_field_help(self):
         messagebox.showinfo("填写说明", (
             "【必填】\n"
-            "· 通用名称 CN：证书名称，填主域名（如 yyhx.com）。留空会自动取第一个 SAN。\n"
+            "· 通用名称 CN：证书名称，填主域名（如 baidu.com）。留空会自动取第一个 SAN。\n"
             "· SAN 域名 / IP：决定证书能用在哪些域名，每行一个或逗号分隔。\n"
             "  支持 *.example.com 泛域名和 IP。泛域名只匹配一级：\n"
-            "  *.yyhx.com 匹配 a.yyhx.com，不匹配 yyhx.com 和 a.b.yyhx.com。\n"
-            "  要同时支持裸域和子域名，请写两行：yyhx.com 和 *.yyhx.com。\n"
+            "  *.baidu.com 匹配 a.baidu.com，不匹配 baidu.com 和 a.b.baidu.com。\n"
+            "  要同时支持裸域和子域名，请写两行：baidu.com 和 *.baidu.com。\n"
             "· 输出目录：每张证书生成到「域名_时间戳」独立目录，不会覆盖已有证书。\n"
             "\n"
             "【可留空】\n"
@@ -3707,7 +4292,7 @@ class SSLCertManagerApp(_TkBase):
             "· 备注：只记录在历史里，方便区分用途。\n"
             "\n"
             "【常见组合】\n"
-            "· 宝塔部署网站：CN=yyhx.com，SAN=yyhx.com + *.yyhx.com，私钥密码留空，\n"
+            "· 宝塔部署网站：CN=baidu.com，SAN=baidu.com + *.baidu.com，私钥密码留空，\n"
             "  PFX 密码填一个（备用导入 IIS）。\n"
             "· 内网 IP 证书：CN=192.168.1.10，SAN=192.168.1.10。\n"
             "· 自建 CA：证书用途选「CA 根证书」，之后用「本地 CA 签发」给服务器证书签名。\n"
@@ -3742,6 +4327,10 @@ class SSLCertManagerApp(_TkBase):
             "3. 证书检测：支持 PEM / CRT / DER / PFX\n"
             "   · 检测有效期、域名匹配、指纹、密钥匹配\n\n"
             "4. 宝塔部署：复制 KEY 与 PEM 内容到宝塔面板\n\n"
+            "5. OpenSSL 路径：不用固定在某个盘。路径留空或填错时，程序会自动查找：\n"
+            "   环境变量 OPENSSL_* → 程序所在目录 → 系统 PATH → 常见安装位置 → 注册表。\n"
+            "   点「自动查找」会再做一次全盘扫描，并列出本机所有可用版本供选择。\n"
+            "   找到的路径会自动填回输入框并保存到配置。\n\n"
             "安全约束：私钥永不写入日志；绝不覆盖已有证书。"
         ))
 
@@ -3768,7 +4357,7 @@ class SSLCertManagerApp(_TkBase):
 
 
 # ============================================================================
-# 16. 入口
+# 17. 入口
 # ============================================================================
 
 def _enable_dpi_awareness():
@@ -3786,15 +4375,15 @@ def _enable_dpi_awareness():
 
 
 def _cli_openssl_path(argv):
-    """命令行 --openssl 优先，其次读取已保存的 config.json，最后用默认路径"""
+    """命令行 --openssl 优先，其次读取已保存的 config.json；都拿不到就返回空，交由自动查找"""
     if "--openssl" in argv:
         index = argv.index("--openssl")
         if index + 1 < len(argv):
             return argv[index + 1]
     try:
-        return AppConfig().get("openssl_path") or DEFAULT_OPENSSL_PATH
+        return AppConfig().get("openssl_path") or ""
     except Exception:
-        return DEFAULT_OPENSSL_PATH
+        return ""
 
 
 def main(argv=None):
@@ -3809,16 +4398,29 @@ def main(argv=None):
         print("用法：")
         print("  python ssl_cert_manager_pro.py                 启动图形界面")
         print("  python ssl_cert_manager_pro.py --selftest      无界面全链路自检")
-        print("  python ssl_cert_manager_pro.py --check         检测 OpenSSL 是否可用")
+        print("  python ssl_cert_manager_pro.py --check         检测 OpenSSL（找不到时自动查找）")
+        print("  python ssl_cert_manager_pro.py --find-openssl  列出本机所有可用的 OpenSSL")
         print("  python ssl_cert_manager_pro.py --openssl PATH  指定 openssl.exe 路径")
         print("  python ssl_cert_manager_pro.py --version       显示版本")
         return 0
 
+    if "--find-openssl" in argv:
+        # 列出全部：不带 preferred，避免「指定的能用就提前返回」
+        results = find_openssl(deep=True, time_budget=60.0)
+        if not results:
+            print("未找到任何可用的 OpenSSL。")
+            return 1
+        print("找到 %d 个可用的 OpenSSL：" % len(results))
+        for path, version, source in results:
+            print("  %s\n      %s（来源：%s）" % (version, path, source))
+        return 0
+
     if "--check" in argv:
-        runner = OpenSSLRunner(_cli_openssl_path(argv))
+        runner = OpenSSLRunner(_cli_openssl_path(argv), deep_scan=True)
         try:
             print("OpenSSL 可用：%s" % runner.version())
             print("路径：%s" % runner.path)
+            print("来源：%s" % (runner.source or "手动指定"))
             return 0
         except CertManagerError as exc:
             print("OpenSSL 不可用：%s" % exc)
